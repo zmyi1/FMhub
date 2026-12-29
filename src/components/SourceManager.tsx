@@ -363,6 +363,18 @@ export function SourceManager({ onClose, onChanged }: Props) {
                               内置
                             </span>
                           )}
+                          {source.kind === "tvbox" && !source.builtin && (
+                            <span
+                              className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                              style={{
+                                background: "rgba(10,132,255,0.16)",
+                                color: "#0a84ff",
+                              }}
+                              title="由 TVBox 配置解析得到"
+                            >
+                              配置
+                            </span>
+                          )}
                           {!source.enabled && (
                             <span
                               className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
