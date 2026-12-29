@@ -698,6 +698,8 @@ export interface SourceRow {
   kind: string;
   builtin: boolean;
   enabled: boolean;
+  /** 派生来源 TVBox 配置 url；手动/内置源为空字符串 */
+  source_ref: string;
 }
 
 export interface TvboxRow {
