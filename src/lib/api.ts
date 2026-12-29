@@ -702,6 +702,8 @@ export interface SourceRow {
 
 export interface TvboxRow {
   url: string;
+  /** 展示名（本地上传条目为文件名；远程条目为空字符串） */
+  name: string;
   builtin: boolean;
   enabled: boolean;
 }
@@ -752,6 +754,18 @@ export async function listTvboxConfigs(): Promise<TvboxRow[]> {
 export async function addTvboxConfig(url: string): Promise<TvboxRow> {
   try {
     return await invoke<TvboxRow>("tvbox_add", { url });
+  } catch (e) {
+    throw parseError(e);
+  }
+}
+
+/** 上传本地 TVBox 配置文件：fileName 为文件名，content 为文件文本内容 */
+export async function addTvboxConfigLocal(
+  fileName: string,
+  content: string,
+): Promise<TvboxRow> {
+  try {
+    return await invoke<TvboxRow>("tvbox_add_local", { fileName, content });
   } catch (e) {
     throw parseError(e);
   }

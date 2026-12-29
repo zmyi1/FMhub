@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   addSource,
   addTvboxConfig,
+  addTvboxConfigLocal,
   getProxyStats,
   listSources,
   listTvboxConfigs,
@@ -111,6 +112,8 @@ export function SourceManager({ onClose, onChanged }: Props) {
   const [health, setHealth] = useState<Record<string, HealthSnapshot>>({});
   const [diagPath, setDiagPath] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  /** 隐藏的本地文件选择框（选择 TVBox JSON 配置后读取文本上传） */
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -175,6 +178,26 @@ export function SourceManager({ onClose, onChanged }: Props) {
     }
     const ok = await run("add-tvbox", () => addTvboxConfig(tvboxUrl), "已添加 TVBox 配置");
     if (ok) setTvboxUrl("");
+  };
+
+  /** 选择本地配置文件：读取文本后传给后端内嵌入库（无需远程地址） */
+  const handleLocalFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    // 清空 value，允许再次选择同一个文件触发 onChange
+    event.target.value = "";
+    if (!file) return;
+    let text: string;
+    try {
+      text = await file.text();
+    } catch {
+      toast("读取本地文件失败", "error");
+      return;
+    }
+    await run(
+      "add-tvbox-local",
+      () => addTvboxConfigLocal(file.name, text),
+      "已添加本地配置",
+    );
   };
 
   const handleReload = async () => {
@@ -442,10 +465,13 @@ export function SourceManager({ onClose, onChanged }: Props) {
                       className="px-3 py-3 text-[12px]"
                       style={{ color: "var(--text-tertiary)" }}
                     >
-                      暂无配置。添加 TVBox JSON 配置地址后会自动发现其中的采集源。
+                      暂无配置。填写 TVBox JSON 配置地址，或直接上传本地配置文件，保存后会自动发现其中的采集源。
                     </p>
                   ) : (
-                    tvbox.map((config) => (
+                    tvbox.map((config) => {
+                      const isLocal = config.url.startsWith("local://");
+                      const displayName = config.name || config.url;
+                      return (
                       <div
                         key={config.url}
                         className="flex items-center gap-3 px-3 py-2"
@@ -455,10 +481,21 @@ export function SourceManager({ onClose, onChanged }: Props) {
                           <div className="flex items-center gap-1.5">
                             <span
                               className="truncate text-[12.5px]"
-                              title={config.url}
+                              title={displayName}
                             >
-                              {config.url}
+                              {displayName}
                             </span>
+                            {isLocal && (
+                              <span
+                                className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                                style={{
+                                  background: "rgba(48,209,88,0.16)",
+                                  color: "#30d158",
+                                }}
+                              >
+                                本地
+                              </span>
+                            )}
                             {config.builtin && (
                               <span
                                 className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
@@ -505,16 +542,17 @@ export function SourceManager({ onClose, onChanged }: Props) {
                           </button>
                         )}
                       </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <input
                     value={tvboxUrl}
                     onChange={(event) => setTvboxUrl(event.target.value)}
                     placeholder="TVBox 配置地址（https://.../config.json）"
                     className={inputClass}
-                    style={{ ...inputStyle, flex: 1 }}
+                    style={{ ...inputStyle, flex: "1 1 260px" }}
                     onKeyDown={(event) => {
                       if (event.key === "Enter") void handleAddTvbox();
                     }}
@@ -530,6 +568,25 @@ export function SourceManager({ onClose, onChanged }: Props) {
                   >
                     添加配置
                   </button>
+                  <button
+                    disabled={busy !== null}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="shrink-0 rounded-lg px-4 py-2 text-[12.5px] font-semibold transition-all active:scale-[0.97] disabled:opacity-50"
+                    style={{
+                      border: "1px dashed var(--border)",
+                      color: "var(--text-secondary)",
+                    }}
+                    title="选择本地 TVBox JSON 配置文件（.json/.txt/.conf），上传后内嵌保存，无需远程地址"
+                  >
+                    {busy === "add-tvbox-local" ? "上传中..." : "上传本地配置"}
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".json,.txt,.conf,.m3u,.dat"
+                    className="hidden"
+                    onChange={(event) => void handleLocalFile(event)}
+                  />
                 </div>
               </section>
 

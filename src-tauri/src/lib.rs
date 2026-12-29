@@ -458,6 +458,14 @@ fn tvbox_add(url: String) -> Result<storage::TvboxRow, String> {
     Ok(row)
 }
 
+/// 上传本地 TVBox 配置文件（文本由前端读取后传入，内嵌入库）
+#[tauri::command]
+fn tvbox_add_local(file_name: String, content: String) -> Result<storage::TvboxRow, String> {
+    let row = storage::tvbox_add_local(&file_name, &content)?;
+    sources::invalidate_cache();
+    Ok(row)
+}
+
 #[tauri::command]
 fn tvbox_remove(url: String) -> Result<(), String> {
     storage::tvbox_remove(&url)?;
@@ -633,6 +641,7 @@ pub fn run() {
             source_set_enabled,
             tvbox_list,
             tvbox_add,
+            tvbox_add_local,
             tvbox_remove,
             tvbox_set_enabled,
             sources_reload,

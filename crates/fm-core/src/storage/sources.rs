@@ -2,6 +2,7 @@
 
 use super::{now_ms, with_conn, with_conn_err, SourceRow, TvboxRow};
 use crate::models::SourceDef;
+use sha2::{Digest, Sha256};
 
 const MAX_NAME_CHARS: usize = 40;
 
@@ -132,18 +133,30 @@ pub fn enabled_sources() -> Vec<SourceDef> {
 
 // ─── TVBox 配置 ──────────────────────────────────────────────────────────────
 
+/// 本地上传配置文件的大小上限（512KB），配置文本内嵌进 SQLite，避免大文件撑库
+const MAX_LOCAL_CONFIG_BYTES: usize = 512 * 1024;
+
+/// 本地配置条目的地址前缀（非 http(s)，仅作库内主键与前端识别标记）
+pub const LOCAL_CONFIG_PREFIX: &str = "local://";
+
+/// 判断一条 TVBox 配置是否为本地上传条目
+pub fn is_local_tvbox(url: &str) -> bool {
+    url.starts_with(LOCAL_CONFIG_PREFIX)
+}
+
 pub fn tvbox_list() -> Vec<TvboxRow> {
     with_conn(|conn| {
         let mut out = Vec::new();
         let mut stmt = conn.prepare(
-            "SELECT url, builtin, enabled FROM tvbox_configs \
+            "SELECT url, name, builtin, enabled FROM tvbox_configs \
              ORDER BY builtin DESC, created_at ASC, url ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(TvboxRow {
                 url: row.get(0)?,
-                builtin: row.get::<_, i64>(1)? != 0,
-                enabled: row.get::<_, i64>(2)? != 0,
+                name: row.get(1)?,
+                builtin: row.get::<_, i64>(2)? != 0,
+                enabled: row.get::<_, i64>(3)? != 0,
             })
         })?;
         for row in rows.flatten() {
@@ -169,12 +182,73 @@ pub fn tvbox_add(url: &str) -> Result<TvboxRow, String> {
             return Err("该 TVBox 配置已存在".to_string());
         }
         conn.execute(
-            "INSERT INTO tvbox_configs (url, builtin, enabled, created_at) VALUES (?1, 0, 1, ?2)",
+            "INSERT INTO tvbox_configs (url, name, builtin, enabled, created_at) \
+             VALUES (?1, '', 0, 1, ?2)",
             rusqlite::params![url, now_ms()],
         )
         .map_err(|e| format!("添加 TVBox 配置失败: {e}"))?;
         Ok(TvboxRow {
             url: url.clone(),
+            name: String::new(),
+            builtin: false,
+            enabled: true,
+        })
+    })
+}
+
+/// 上传本地 TVBox 配置文件：校验 JSON 可解析且含 type=1 源，文本内嵌入库
+///
+/// `file_name` 为上传时的文件名（仅作展示名），`content` 为文件文本内容。
+pub fn tvbox_add_local(file_name: &str, content: &str) -> Result<TvboxRow, String> {
+    let content = content.trim();
+    if content.is_empty() {
+        return Err("配置文件内容为空".to_string());
+    }
+    if content.len() > MAX_LOCAL_CONFIG_BYTES {
+        return Err("配置文件过大（超过 512KB），请选择更小的配置文件".to_string());
+    }
+    // 复用与远程配置同一套解析口径：必须能解析出至少一个 type=1 采集源
+    let sites = crate::sources::extract_type1(content);
+    if sites.is_empty() {
+        return Err("配置里没有可用的 type=1 采集源，请检查文件内容".to_string());
+    }
+
+    let name = file_name
+        .trim()
+        .rsplit(|c: char| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("本地配置")
+        .trim()
+        .chars()
+        .take(MAX_NAME_CHARS)
+        .collect::<String>();
+    let name = if name.is_empty() { "本地配置".to_string() } else { name };
+
+    // 以内容哈希作主键：同一份内容重复上传不重复入库
+    let digest = Sha256::digest(content.as_bytes());
+    let hash = &hex::encode(digest)[..16];
+    let url = format!("{}{}", LOCAL_CONFIG_PREFIX, hash);
+
+    with_conn_err(|conn| {
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT url FROM tvbox_configs WHERE url = ?1",
+                [&url],
+                |row| row.get(0),
+            )
+            .ok();
+        if exists.is_some() {
+            return Err("该本地配置已存在".to_string());
+        }
+        conn.execute(
+            "INSERT INTO tvbox_configs (url, name, data, builtin, enabled, created_at) \
+             VALUES (?1, ?2, ?3, 0, 1, ?4)",
+            rusqlite::params![url, name, content, now_ms()],
+        )
+        .map_err(|e| format!("添加本地配置失败: {e}"))?;
+        Ok(TvboxRow {
+            url: url.clone(),
+            name,
             builtin: false,
             enabled: true,
         })
@@ -214,13 +288,23 @@ pub fn tvbox_set_enabled(url: &str, enabled: bool) -> Result<(), String> {
     })
 }
 
-pub fn enabled_tvbox_urls() -> Vec<String> {
+/// 启用中的 TVBox 配置条目：`(地址, 内嵌文本)`
+///
+/// 远程条目文本为 `None`（运行时按 URL 拉取）；本地上传条目文本为 `Some`，
+/// 收集源时直接解析内嵌文本，不再发起 HTTP 请求。
+pub fn enabled_tvbox_entries() -> Vec<(String, Option<String>)> {
     with_conn(|conn| {
         let mut out = Vec::new();
         let mut stmt = conn.prepare(
-            "SELECT url FROM tvbox_configs WHERE enabled = 1 ORDER BY builtin DESC, created_at ASC",
+            "SELECT url, data FROM tvbox_configs WHERE enabled = 1 \
+             ORDER BY builtin DESC, created_at ASC",
         )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map([], |row| {
+            let url: String = row.get(0)?;
+            let data: String = row.get(1)?;
+            let data = if data.is_empty() { None } else { Some(data) };
+            Ok((url, data))
+        })?;
         for row in rows.flatten() {
             out.push(row);
         }
@@ -261,9 +345,31 @@ mod tests {
         let cfg = "https://tvbox.example.com/config.json";
         tvbox_add(cfg).unwrap();
         assert!(tvbox_add(cfg).is_err());
-        assert!(enabled_tvbox_urls().iter().any(|u| u == cfg));
+        assert!(enabled_tvbox_entries().iter().any(|(u, _)| u == cfg));
         tvbox_set_enabled(cfg, false).unwrap();
-        assert!(!enabled_tvbox_urls().iter().any(|u| u == cfg));
+        assert!(!enabled_tvbox_entries().iter().any(|(u, _)| u == cfg));
         tvbox_remove(cfg).unwrap();
+
+        // 本地上传配置：可解析出 type=1 源，文本内嵌入库；重复上传去重
+        let local = r#"{
+            "sites": [
+                {"name": "本地好源", "type": 1, "api": "https://local.example.com/api.php/provide/vod"}
+            ]
+        }"#;
+        let row = tvbox_add_local("我的配置.json", local).unwrap();
+        assert!(is_local_tvbox(&row.url));
+        assert_eq!(row.name, "我的配置.json");
+        assert!(tvbox_add_local("我的配置.json", local).is_err());
+        let entries = enabled_tvbox_entries();
+        let (_, text) = entries.iter().find(|(u, _)| u == &row.url).unwrap();
+        assert!(text.is_some());
+        tvbox_set_enabled(&row.url, false).unwrap();
+        assert!(!enabled_tvbox_entries().iter().any(|(u, _)| u == &row.url));
+        tvbox_set_enabled(&row.url, true).unwrap();
+        tvbox_remove(&row.url).unwrap();
+
+        // 坏内容：解析不出 type=1 源应拒绝
+        assert!(tvbox_add_local("坏配置.json", "not a json").is_err());
+        assert!(tvbox_add_local("空配置.json", "").is_err());
     }
 }

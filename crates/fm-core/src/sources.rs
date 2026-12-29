@@ -130,7 +130,7 @@ pub async fn collect_priority<T>(
 // ─── 源发现 ────────────────────────────────────────────────────────────────
 
 /// 从 TVBox 配置 JSON 提取 type=1 XML API 源
-fn extract_type1(text: &str) -> Vec<SourceDef> {
+pub fn extract_type1(text: &str) -> Vec<SourceDef> {
     let mut out = Vec::new();
     let cleaned = strip_comments(text);
     let val: serde_json::Value = match serde_json::from_str(&cleaned) {
@@ -289,43 +289,57 @@ pub async fn collect_sources() -> Vec<SourceDef> {
             .collect()
     };
 
-    let tvbox_configs: Vec<String> = if storage::is_ready() {
-        storage::enabled_tvbox_urls()
+    let tvbox_entries: Vec<(String, Option<String>)> = if storage::is_ready() {
+        storage::enabled_tvbox_entries()
     } else {
-        TVBOX_CONFIGS.iter().map(|s| s.to_string()).collect()
+        TVBOX_CONFIGS
+            .iter()
+            .map(|s| (s.to_string(), None))
+            .collect()
     };
 
-    if !tvbox_configs.is_empty() {
+    if !tvbox_entries.is_empty() {
         let mut seen: HashSet<String> = sources.iter().map(|s| s.url.clone()).collect();
         let mut tasks = Vec::new();
-        for raw in tvbox_configs {
-            let u = idn_encode(&raw);
-            tasks.push(tokio::spawn(async move {
-                let resp = CLIENT
-                    .get(&u)
-                    .timeout(Duration::from_secs(10))
-                    .send()
-                    .await
-                    .ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                resp.bytes()
-                    .await
-                    .ok()
-                    .map(|b| String::from_utf8_lossy(&b).to_string())
-            }));
-        }
-        for r in join_all(tasks).await {
-            if let Ok(Some(text)) = r {
-                for s in extract_type1(&text) {
-                    // 部分配置使用中文域名，reqwest 需要 ASCII 主机名，统一转 punycode
-                    let url = idn_encode(&normalize_api_url(&s.url));
-                    if seen.insert(url.clone()) {
-                        let name = s.name.trim().to_string();
-                        if !name.is_empty() {
-                            sources.push(SourceDef { name, url });
+        let mut local_texts = Vec::new();
+        for (raw, embedded) in tvbox_entries {
+            match embedded {
+                // 本地上传条目：文本已内嵌，直接留到本线程解析，不发起 HTTP
+                Some(text) => local_texts.push(text),
+                None => {
+                    let u = idn_encode(&raw);
+                    tasks.push(tokio::spawn(async move {
+                        let resp = CLIENT
+                            .get(&u)
+                            .timeout(Duration::from_secs(10))
+                            .send()
+                            .await
+                            .ok()?;
+                        if !resp.status().is_success() {
+                            return None;
                         }
+                        resp.bytes()
+                            .await
+                            .ok()
+                            .map(|b| String::from_utf8_lossy(&b).to_string())
+                    }));
+                }
+            }
+        }
+        let mut texts: Vec<String> = join_all(tasks)
+            .await
+            .into_iter()
+            .filter_map(|r| r.ok().flatten())
+            .collect();
+        texts.append(&mut local_texts);
+        for text in texts {
+            for s in extract_type1(&text) {
+                // 部分配置使用中文域名，reqwest 需要 ASCII 主机名，统一转 punycode
+                let url = idn_encode(&normalize_api_url(&s.url));
+                if seen.insert(url.clone()) {
+                    let name = s.name.trim().to_string();
+                    if !name.is_empty() {
+                        sources.push(SourceDef { name, url });
                     }
                 }
             }
