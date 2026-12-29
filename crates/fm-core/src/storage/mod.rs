@@ -53,6 +53,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0004_tvbox_local_config",
         include_str!("migrations/0004_tvbox_local_config.sql"),
     ),
+    (
+        "0005_source_ref",
+        include_str!("migrations/0005_source_ref.sql"),
+    ),
 ];
 
 static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
@@ -168,6 +172,8 @@ pub struct SourceRow {
     pub kind: String,
     pub builtin: bool,
     pub enabled: bool,
+    /// 派生来源 TVBox 配置 url；手动/内置源为空
+    pub source_ref: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
