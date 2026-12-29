@@ -462,12 +462,16 @@ fn tvbox_add(url: String) -> Result<storage::TvboxRow, String> {
 #[tauri::command]
 fn tvbox_add_local(file_name: String, content: String) -> Result<storage::TvboxRow, String> {
     let row = storage::tvbox_add_local(&file_name, &content)?;
+    // 解析出的 type=1 源落库为派生源，在「采集源」列表逐条展示
+    let sites = sources::extract_type1(&content);
+    storage::upsert_tvbox_sources(&row.url, &sites)?;
     sources::invalidate_cache();
     Ok(row)
 }
 
 #[tauri::command]
 fn tvbox_remove(url: String) -> Result<(), String> {
+    storage::remove_tvbox_sources(&url)?;
     storage::tvbox_remove(&url)?;
     sources::invalidate_cache();
     Ok(())
@@ -476,16 +480,51 @@ fn tvbox_remove(url: String) -> Result<(), String> {
 #[tauri::command]
 fn tvbox_set_enabled(url: String, enabled: bool) -> Result<(), String> {
     storage::tvbox_set_enabled(&url, enabled)?;
+    storage::set_tvbox_sources_enabled(&url, enabled)?;
     sources::invalidate_cache();
     Ok(())
 }
 
-/// 源配置变更后重新收集（触发 TVBox 配置重新拉取）
+/// 源配置变更后重新收集（触发 TVBox 配置重新拉取，并重建其派生源）
 #[tauri::command]
 async fn sources_reload() -> usize {
     sources::invalidate_cache();
     categories::invalidate_cache();
+    rebuild_tvbox_derived().await;
     sources::collect_sources().await.len()
+}
+
+/// 重新解析全部启用 TVBox 配置，把 type=1 源落库为派生源（与手动源统一展示/巡检）
+async fn rebuild_tvbox_derived() {
+    if !storage::is_ready() {
+        return;
+    }
+    let entries = storage::enabled_tvbox_entries();
+    for (raw, embedded) in entries {
+        let text = match embedded {
+            Some(t) => t,
+            None => {
+                let u = sources::idn_encode(&raw);
+                let Ok(resp) = client::CLIENT
+                    .get(&u)
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await
+                else {
+                    continue;
+                };
+                if !resp.status().is_success() {
+                    continue;
+                }
+                match resp.bytes().await {
+                    Ok(b) => String::from_utf8_lossy(&b).to_string(),
+                    Err(_) => continue,
+                }
+            }
+        };
+        let sites = sources::extract_type1(&text);
+        let _ = storage::upsert_tvbox_sources(&raw, &sites);
+    }
 }
 
 /// 当前健康快照：判定分级、延迟 EWMA、出片率。
@@ -579,6 +618,7 @@ pub fn run() {
             // 预热源列表与分类目录：TVBox 配置、各源 class 接口都放到启动阶段，
             // 分类浏览要用「各源自己的叶子分类 id」，不能等用户点开分类才开始学
             tauri::async_runtime::spawn(async {
+                rebuild_tvbox_derived().await;
                 let list = sources::collect_sources().await;
                 categories::discover(&list).await;
             });
