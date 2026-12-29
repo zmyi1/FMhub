@@ -3,6 +3,7 @@
 use super::{now_ms, with_conn, with_conn_err, SourceRow, TvboxRow};
 use crate::models::SourceDef;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 const MAX_NAME_CHARS: usize = 40;
 
@@ -25,7 +26,7 @@ pub fn source_list() -> Vec<SourceRow> {
     with_conn(|conn| {
         let mut out = Vec::new();
         let mut stmt = conn.prepare(
-            "SELECT name, url, kind, builtin, enabled FROM sources \
+            "SELECT name, url, kind, builtin, enabled, source_ref FROM sources \
              ORDER BY builtin DESC, created_at ASC, name ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -35,6 +36,7 @@ pub fn source_list() -> Vec<SourceRow> {
                 kind: row.get(2)?,
                 builtin: row.get::<_, i64>(3)? != 0,
                 enabled: row.get::<_, i64>(4)? != 0,
+                source_ref: row.get(5)?,
             })
         })?;
         for row in rows.flatten() {
@@ -76,6 +78,7 @@ pub fn source_add(name: &str, url: &str) -> Result<SourceRow, String> {
             kind: "cms".to_string(),
             builtin: false,
             enabled: true,
+            source_ref: String::new(),
         })
     })
 }
@@ -284,6 +287,102 @@ pub fn tvbox_set_enabled(url: &str, enabled: bool) -> Result<(), String> {
         if changed == 0 {
             return Err("配置不存在".to_string());
         }
+        Ok(())
+    })
+}
+
+/// 把某 TVBox 配置解析出的 type=1 源落库为派生源，与手动源统一在采集源列表展示、巡检。
+///
+/// 以本次清单为准重建：清单里已不存在的旧派生源删除；已存在的源保留其启用状态，
+/// 不覆盖手动添加的同名接口（kind 保持 cms）。
+pub fn upsert_tvbox_sources(
+    config_url: &str,
+    sites: &[SourceDef],
+) -> Result<(), String> {
+    with_conn_err(|conn| {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut rows: Vec<(String, String)> = Vec::new();
+        for site in sites {
+            let url = normalize_source_url(&site.url);
+            if url.is_empty() {
+                continue;
+            }
+            seen.insert(url.clone());
+            let name = site.name.trim().to_string();
+            let name = if name.is_empty() { "未知源".to_string() } else { name };
+            rows.push((url, name));
+        }
+
+        // 清理本配置下、本次清单里已不存在的旧派生源
+        let old: Vec<String> = conn
+            .prepare("SELECT url FROM sources WHERE kind = 'tvbox' AND source_ref = ?1")
+            .map_err(|e| format!("查询派生源失败: {e}"))?
+            .query_map([config_url], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("读取派生源失败: {e}"))?
+            .flatten()
+            .collect();
+        for old_url in old {
+            if !seen.contains(&old_url) {
+                conn.execute("DELETE FROM sources WHERE url = ?1", [&old_url])
+                    .map_err(|e| format!("清理失效派生源失败: {e}"))?;
+            }
+        }
+
+        for (url, name) in rows {
+            let existing = conn
+                .query_row(
+                    "SELECT enabled, kind FROM sources WHERE url = ?1",
+                    [&url],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .ok();
+            match existing {
+                Some((enabled, kind)) => {
+                    // 手动添加的 cms 源不被派生记录覆盖
+                    if kind == "cms" {
+                        continue;
+                    }
+                    conn.execute(
+                        "UPDATE sources SET name = ?2, kind = 'tvbox', source_ref = ?3 WHERE url = ?1",
+                        rusqlite::params![url, name, config_url],
+                    )
+                    .map_err(|e| format!("更新派生源失败: {e}"))?;
+                    let _ = enabled;
+                }
+                None => {
+                    conn.execute(
+                        "INSERT INTO sources (url, name, kind, builtin, enabled, source_ref, created_at) \
+                         VALUES (?1, ?2, 'tvbox', 0, 1, ?3, ?4)",
+                        rusqlite::params![url, name, config_url, now_ms()],
+                    )
+                    .map_err(|e| format!("插入派生源失败: {e}"))?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// 删除某 TVBox 配置派生出来的全部源（配置被删除时联动）
+pub fn remove_tvbox_sources(config_url: &str) -> Result<(), String> {
+    with_conn_err(|conn| {
+        conn.execute(
+            "DELETE FROM sources WHERE kind = 'tvbox' AND source_ref = ?1",
+            [config_url],
+        )
+        .map_err(|e| format!("清理派生源失败: {e}"))?;
+        Ok(())
+    })
+}
+
+/// 联动停用/启用某 TVBox 配置派生的全部源
+pub fn set_tvbox_sources_enabled(config_url: &str, enabled: bool) -> Result<(), String> {
+    with_conn_err(|conn| {
+        conn.execute(
+            "UPDATE sources SET enabled = ?1 WHERE kind = 'tvbox' AND source_ref = ?2",
+            rusqlite::params![if enabled { 1 } else { 0 }, config_url],
+        )
+        .map_err(|e| format!("更新派生源状态失败: {e}"))?;
         Ok(())
     })
 }
